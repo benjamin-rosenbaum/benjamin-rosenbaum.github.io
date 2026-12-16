@@ -709,7 +709,7 @@ bayes_R2(fit.2)
 bayes_R2(fit.0)
 ```
 
-Marginal R2, however, differ quite a lot:
+Marginal R2, however, differ a bit:
 
 ```{r}
 #| warning: FALSE
