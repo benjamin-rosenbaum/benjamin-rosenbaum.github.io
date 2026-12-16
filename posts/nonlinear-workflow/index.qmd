@@ -1,0 +1,789 @@
+---
+title: "Nonlinear modeling workflow for the ChickWeight dataset"
+description: "From nonlinear curve fitting to proper statistical modeling with brms. Complete Bayesian workflow with treatment variables, random effects and model comparison."
+author: "Benjamin Rosenbaum"
+date: "2026-12-16"
+bibliography: references.bib
+csl: british-ecological-society.csl
+editor:
+  markdown: 
+    wrap: 72
+format:
+  html:
+    toc: true
+    toc-depth: 3          
+    toc-location: left    
+    toc-title: "Contents"
+    number-sections: true 
+    toc-expand: 3         
+---
+
+
+This is a description of my workflow for nonlinear modeling with `brms`. The goal is to present proper statistical modeling with a nonlinear core function and additional predictors. I am using the classical `ChickWeight` dataset and will test the hypothesis how diet affects growth. First, I demonstrate how to validate the nonlinear prediction function (growth curve), choose a statistical model (residual distribution), and test appropriate priors (model parameters). Then, I will consider how to include predictors (according to the hypothesis), account for non-independence in observations (pseudo-replication), and finally choose a proper method for model comparison (cross validation).
+
+[I recommend checking my introduction to nonlinear modeling with brms.](https://github.com/benjamin-rosenbaum/nonlinear-statistics)
+
+
+```{r}
+#| warning: FALSE
+library("brms")
+library("ggplot2")
+library("patchwork") # multiple plots
+library("bayesplot") # posterior plots
+library("emmeans")   # compute contrasts
+library("DHARMa")    # model checking
+options(
+  brms.backend = "stanli",  # FAST backend for brms
+  mc.cores = 4              # use 4 CPUs for sampling
+)
+```
+
+
+```{r}
+#| label: setup
+#| include: FALSE
+options(
+  brms.silent = 2,
+  width = 200
+)
+``` 
+
+
+## The dataset
+
+The weight of chickling individuals is tracked for 21 days. There are 50 individuals, so the data consists of 50 time series, and each chickling is fed one of the four diets. There are three points we should keep in mind for later.
+
+1. Variation in weights increases over time. So the growth curves will have to account for that and, if not sufficient, the residual distribution will have to make up for potential overdispersion. 
+2. Observations are not independent as we track individuals along time. To account for this pseudoreplication (a single individual has multiple observations), we eventually have to use some random effects structure.
+3. `Diet` and `Chick` ID are not crossed (that would be if an individual is fed different diets on different days), but nested (a diet as assigned to multiple individuals over the whole observation period). When testing for the effect of diet, this has to be treated carefully in model comparison. 
+
+It's (comparably) simple to fit a nonlinear curve through a point cloud in brms. Proper statistical modeling, however, requires cautious steps and tests along the way. We will see how this shapes the final answer on the research question of diets affecting early chickling growth. 
+
+```{r}
+df = ChickWeight
+head(df)
+
+ggplot(df, aes(x=Time, y=weight, col=Diet)) +
+  geom_jitter(alpha=0.6)
+```
+
+```{r}
+ggplot(df, aes(x=Time, y=weight, col=Diet, group=Chick)) +
+  geom_line(alpha=0.6) 
+```
+
+
+## Test model
+
+Before trying to model all aspects of the data, I like to slowly build up my model from simple to more complex. This workflow is not what would end up in a paper. To me, it is crucial to understand what all model parts are doing. Testing and validating their correctness works much better in an incremental way. 
+
+### Model formula
+
+I am using the logistic growth model here exclusively. Feel free to test other growth models and compare them with methods outlined in the [model comparison section](#sec-model-comparison).
+
+We start implementing the model formula. Based on 3 parameters initial weight `w0` ("intercept"), maximum weight `wmax` ("asymptote") and maximum growth rate `r` ("slope"), it predicts weight as a function of time [days]. It can be derived analytically from the differential equation for logistic growth $dw/dt=rw(1-w/w_{\max})$, $w(0)=w_0$ in its closed form:
+
+$$\text{weight}(Time) \sim  \frac{\textcolor{red}{w_\max}}{1+\left( \frac{\textcolor{red}{w_\max}}{\textcolor{red}{w_0}}-1\right) e^{-\textcolor{red}r\cdot Time} } $$
+A quick check with some educated guess for the parameters to see if we didn't cause any typos in the equation:
+
+```{r}
+w0 = 30
+wmax = 300
+r = 0.2
+
+ggplot(df, aes(x=Time, y=weight, col=Diet)) +
+  geom_jitter(alpha=0.6) +
+  stat_function(fun=function(x) wmax/(1+(wmax/w0-1)*exp(-r*x)),
+                color="black", linewidth=1) 
+
+```
+
+
+
+### Prior predictive checks
+
+Prior distributions are, to my experience, often a source of distress for students, but they don't have to be! While old-school Bayesian statistics followed the principle of defining priors before even looking at the data, it is nowadays much more accepted and encouraged to perform prior predictive checks. In nonlinear modeling, where by definition the prediction is a nonlinear function of the parameters, it is often crucial to define priors to achieve convergence of the MCMC algorithm.
+
+We will use a subset of the data and start modeling without any other predictors.
+
+```{r}
+df.1 = subset(df, Diet==1)
+ggplot(df.1, aes(x=Time, y=weight, col=Diet, group=Chick)) +
+  geom_line(alpha=0.6) 
+```
+
+This is the model formula, including a residual distribution family. Here, a gamma distribution is chosen, which accounts for the strictly positive response, and will also account for some of the dispersion (mean-variance scaling). brms would by default use a log-link, which we overwrite with the identity-link, since our model `weight~...` already predicts on the positive scale. 
+
+
+
+```{r}
+mod.test = bf(weight ~ wmax/(1.0+(wmax-w0)/w0*exp(-r*Time)),
+              family = Gamma(link="identity"),
+              w0 + wmax + r ~ 1,
+              nl = TRUE)
+
+default_prior(mod.test,
+              data = df.1)
+```
+
+`default_prior()` shows the parameter structure. Note that (1) the gamma distribution comes with an additional `shape` parameter, and (2) each (potential) prior for the model parameter appears in two lines. For each, the first line tells us if there is an overall prior specified for all coefficients associated with that model parameter (e.g. for both intercept and slope, if we had modelled `r~predictor`). The second line tells us if there is a prior specifically for the "intercept" of that parameter. We here just used `r~1`, so there only is an intercept and both lines tell us the same thing.
+
+Let's start with some initial priors. First, intercept `w0` and asymptope `wmax` are given normal priors, with means roughly guessed from the data and generous standard deviations. Note that these parameters need to be positive, so we truncate the distributions at a lower bound `lb=0`. Then for the maximum growth rate, which we know is truly positive, we use a gamma prior that really drops down to zero probability when the parameter approaches 0. For the shape parameter of the residual distribution, we try the same positive gamma prior.
+
+```{r}
+prior.test = c(prior(normal( 50, 20), nlpar=w0,    lb=0),
+               prior(normal(300,150), nlpar=wmax,  lb=0),
+               prior(gamma(2,1),      nlpar=r,     lb=0),
+               prior(gamma(2,1),      class=shape, lb=0))
+ggplot() +
+  geom_function(fun=dgamma, args=list(shape=2, rate=1), n=500) +
+  xlim(0,5) + 
+  labs(x="x", y="Density", title="Gamma(2,1) prior")
+```
+
+For the prior predictive check, the model is "fitted" using `sample_prior="only"`. Here, MCMC just explores the joint prior distribution, instead of sampling from the posterior (which would additionally include information from the observations). Then, brms functions can be used to conveniently plot prior predictive checks, e.g. "fitted" values from the prior distribution.
+
+
+```{r}
+fit.test = brm(mod.test,
+               prior = prior.test,
+               data = df.1,
+               sample_prior = "only") # for prior predictive checks
+plot(conditional_effects(fit.test),
+     points = TRUE)
+```
+
+The growth rate seems much too high, and indeed a maximum growth rate of 1 would correspond to a daily increase in $e^1\approx 2.71$, which is almost a tripling. A brief online search for daily growth rates tells me that it is rather $\approx0.1$. A new gamma prior with a higher rate parameter (inversely proportional to the mean) looks much better. Also, we decrease the rate parameter in the shape prior, to make it less informative (allows a wider range of shape parameter values in the residual distribution).
+
+```{r}
+prior.test = c(prior(normal( 50, 20), nlpar=w0,    lb=0),
+               prior(normal(300,150), nlpar=wmax,  lb=0),
+               prior(gamma(2,10),     nlpar=r,     lb=0),
+               prior(gamma(2,0.1),    class=shape, lb=0))
+ggplot() +
+  geom_function(fun=dgamma, args=list(shape=2, rate=10), n=500) +
+  xlim(0,5) + 
+  labs(x="x", y="Density", title="Gamma(2,10) prior for growth rate")
+```
+
+New prior prediction curves approximately follow the data. Credible intervals (posterior **fitted values** using deterministic model part only) and prediction intervals (posterior **predicted values** using deterministic model part and residual distribution) widely cover the range of the data, without making too unrealistic predictions (e.g., order of magnitude difference). This looks good to me as a weakly informative prior distribution.
+
+```{r}
+#| warning: FALSE
+fit.test = brm(mod.test,
+               prior = prior.test,
+               data = df.1,
+               sample_prior = "only") # for prior predictive checks
+plot(conditional_effects(fit.test),
+     points = TRUE) 
+plot(conditional_effects(fit.test, method="posterior_predict"),
+     points = TRUE)
+```
+
+Here, can easily plot predictions against `Time` because there is only this single predictor. In models with multiple predictors, `pp_check()` offers many ways to plot observed vs predicted, by comparing a histogram of the observed response (which is always univariate) to histograms of predicted responses. For prior predictive checks, this also looks good to me.
+
+```{r}
+#| warning: FALSE
+pp_check(fit.test, ndraws=200) + # 200 predicted datasets
+  scale_x_continuous(limits=c(0,800)) +
+  scale_y_continuous(limits=c(0,0.02))
+```
+
+
+Now we are confident that these weakly informative prior distributions will guide the following model fits towards "reasonable" predictions, without constricting the search space too much. We used both some information eyeballed from the raw data (intercept and asymptote), as well as  previous experience (growth rate).
+
+
+### Model fitting
+
+Finally we can actually fit the model to the data, and we first verify MCMC convergence by checking the `Rhat` column in the summary and looking at the traceplots (I am  doing this once here and will skip this in later fits, but you should always do that).
+
+```{r}
+#| warning: FALSE
+fit.test = brm(mod.test,
+               prior = prior.test,
+               data = df.1)
+summary(fit.test)
+plot(fit.test)
+```
+
+Additionally, I am comparing prior and posterior distributions. There is not built-in brms function, so we have to add the prior distributions from above manually to the posterior density plots. I am looking for cases of prior and posterior density closely overlapping. This would indicate a very strict prior, or that the data did not provide enough information on that model parameter. If this was the case, I would re-run the model with less informative priors and see if the model results still hold. Here, however, everything looks good.
+
+```{r}
+#| warning: FALSE
+p1 = mcmc_dens(fit.test, pars="b_w0_Intercept") + 
+  geom_function(fun=dnorm, args=list(mean=50, sd=20), 
+                colour="lightblue3", linewidth=1.5) +
+  xlim(20,70)
+p2 = mcmc_dens(fit.test, pars="b_wmax_Intercept") + 
+  geom_function(fun=dnorm, args=list(mean=300, sd=150), 
+                colour="lightblue3", linewidth=1.5) +
+  xlim(0,700)
+p3 = mcmc_dens(fit.test, pars="b_r_Intercept") + 
+  geom_function(fun=dgamma, args=list(shape=2, rate=10), 
+                colour="lightblue3", linewidth=1.5) +
+  xlim(0,0.4)
+p4 = mcmc_dens(fit.test, pars="shape") + 
+  geom_function(fun=dgamma, args=list(shape=2, rate=0.1), 
+                colour="lightblue3", linewidth=1.5) +
+  xlim(0,30)
+p1 + p2 + p3 + p4 + plot_layout(ncol = 2, nrow = 2)
+```
+
+Now that we verified convergence and inspected the parameters' posterior distribution, we need to check model fit. While above prior predictive checks only needed to cover the data generously, posterior predictive checks need to be accurate. We are looking for **fitted** values to represent the observations' mean and for **predicted** values to cover the observations' distribution (both conditional on predictor value `Time`).  
+
+```{r}
+plot(conditional_effects(fit.test),
+     points = TRUE)
+plot(conditional_effects(fit.test, method="posterior_predict"),
+     points = TRUE)
+```
+
+That is almost looking good, but note how prediction intervals are a bit too wide early in the growth curve, while they are a bit too narrow later in the experiment. So there seems to be a slight mismatch in dispersion (mean-variance scaling), which could introduce bias in parameter estimates. The posterior predictive check also shows a weak, but systematic difference between observed and predicted histograms of the response values. The `scatter_avg` plot on the right shows observed vs. predicted values and its dispersion, while the density plot on the left shows if this dispersion is accurately accounted for in the statistical model. 
+
+```{r}
+p1 = pp_check(fit.test, ndraws=200) + theme(legend.position="top") 
+p2 = pp_check(fit.test, type="scatter_avg", ndraws=200)   
+p1 + p2
+```
+
+While these posterior predictive plots are often difficult to read, the [DHARMa package](https://cran.r-project.org/web/packages/DHARMa/vignettes/DHARMa.html) allows a more accurate inspection of the residuals. I usually rely on the [DHARMa.helpers package](https://pakillo.github.io/DHARMa.helpers/) to plot brms model checks, but for me it throws an error with nonlinear models. Nevertheless, a DHARMa object can be created manually by extracting fitted and predicted distributions from the fitted model.
+
+```{r}
+model.check = createDHARMa(
+  simulatedResponse = t(posterior_predict(fit.test)),
+  observedResponse = df.1$weight,
+  fittedPredictedResponse = apply(t(posterior_epred(fit.test)), 1, mean))
+plot(model.check)
+```
+
+QQ-plot and residual plot confirm our suspicion about overdispersion (variance increases stronger with the mean than the model predicts). We could try modeling this overdispersion with a distributional model (modeling the residual distribution's shape parameter as a function of time `shape~Time`). However, we will just keep that in mind for later, since we have not included all predictors yet (Chick ID), which could make up for this overdispersion already, once included.
+
+### Adding predictor Diet
+
+We now include the factor `Diet` according to our research question. Which model parameters should depend on the diet? We test how it affects growth rates `r` and final weights `wmax`. We assume that initial weight `w0` is not affected by diet, since the chicks parents are all fed an identical diet. By specifying `~0+Diet` we switch from default dummy-coding to effects coding. This implies model parameters are four growth rates `r_Diet1`, `r_Diet2`,`r_Diet3`,`r_Diet4`; same for the four maximum weights. This makes prior specification a bit simpler. (Note that classical dummy-coded parameters `~Diet` would require a prior for the reference level, and priors for the remaining level contrasts.)
+
+```{r}
+mod.test.2 = bf(weight ~ wmax/(1.0+(wmax-w0)/w0*exp(-r*Time)),
+                family = Gamma(link="identity"),
+                w0 ~ 1,
+                wmax + r ~ 0 + Diet,
+                nl = TRUE)
+
+default_prior(mod.test.2,
+              data = df)
+
+```
+
+Using the same priors as above, parameters for all factor levels get the same prior, which we check with the `validate_prior()` function. I'm not doing prior predictive checks here for the sake of brevity, but feel free to give it a try on your own!
+
+```{r}
+prior.test.2 = c(prior(normal( 50, 20), nlpar=w0,    lb=0),
+                 prior(normal(300,150), nlpar=wmax,  lb=0),
+                 prior(gamma(2,10),     nlpar=r,     lb=0),
+                 prior(gamma(2,0.1),    class=shape, lb=0))
+
+validate_prior(prior.test.2,
+               formula = mod.test.2,
+               data = df)
+```
+
+Model fit and summary look OK!
+
+```{r}
+#| warning: FALSE
+fit.test.2 = brm(mod.test.2,
+                 prior = prior.test.2,
+                 data = df)
+summary(fit.test.2)
+```
+
+Plotting **fitted** values against the data, some difference between diets can be observed.
+
+```{r}
+plot(conditional_effects(fit.test.2,
+                         effects = "Time:Diet",
+                         prob = 0), # don't show CIs
+     points = TRUE, 
+     point_args = list(alpha=0.5, width=0.2, height=0) )
+```
+
+`conditional_effects()` can also plot level-specific parameter estimates directly.
+
+```{r}
+plot(conditional_effects(fit.test.2,
+                         effects = "Diet",
+                         nlpar = "r") )
+```
+
+Here, level-specific parameters are identical to the parameters in the summary table, because we used effects-coding (`~0+Diet`). If you use dummy-coding (`~Diet`), these can be generated with `emmeans`, which also calculates contrasts.
+
+```{r}
+em_r = emmeans(fit.test.2, specs=~Diet, nlpar="r")
+em_r
+pairs(em_r)
+```
+
+The model predicts some level-specific differences in growth rates, also for maximum weights (not shown). To test the overall research question of diet affecting chick growth, this model could be compared to a null model, e.g. `r+wmax ~ 1`, using `loo()`. However, we still have not accounted for pseudo-replication of the observations. 
+
+Here, I just wanted to verify model structure for the **fixed effects part** (Diet), while we will take care of the **random effects part** (Chick) next. 
+
+
+## Mixed effects model
+
+Pseudo-replication (multiple observations per individual) is classically dealt with by using individual ID (here: `Chick`) for random effects. Instead of classical random intercepts, or random intercepts and slopes, we here have three model parameters. It's up to us to decide which of these should be allowed to vary between individuals.
+
+### Random "intercept"
+
+To make ourselves familiar with the random effects structure, we first just let initial weight `w0 ~ (1|Chick)` vary individually. Mathematically, this has the structure
+$$
+\begin{align}
+w_0(\text{Chick}) &= \mu_{w0} + \delta_{w0}(\text{Chick}) \\
+\delta_{w0}(\text{Chick}) & \sim \text{Normal}(0, \sigma_{w0})
+\end{align}
+$$
+with individual-level initial weights $w_0(\text{Chick})$ normally distributed around a population-level mean. In brms you can specify priors for this mean $\mu_{w0}$ and the standard deviation $\sigma_{w0}$. However, this will not guarantee positive individual-level parameters and brms does not permit to put boundaries on them. For now, we hope that the model and the MCMC algorithm will behave properly and estimate positive parameters. 
+
+The random effect is added to the previous model formula. Note that the prior for parameter `w0` now is a prior for the population mean $\mu_{w0}$ (marginal $w_0$), not for the individual $w_0(\text{Chick})$ (conditional $w_0$).
+
+```{r}
+mod.1 = bf(weight ~ wmax/(1.0+(wmax-w0)/w0*exp(-r*Time)),
+           family = Gamma(link="identity"),
+           w0 ~ (1|Chick),
+           wmax + r ~ 0 + Diet,
+           nl = TRUE)
+
+prior.1 = c(prior(normal( 50, 20), nlpar=w0,    lb=0),
+            prior(normal(300,150), nlpar=wmax,  lb=0),
+            prior(gamma(2,10),     nlpar=r,     lb=0),
+            prior(gamma(2,0.1),    class=shape, lb=0))
+
+validate_prior(formula = mod.1,
+               prior = prior.1,
+               data = df)
+```
+
+brms automatically chooses a prior for the initial weights' standard deviation $\sigma_{w0}$. While these default `sd` priors tend to work well in linear models, the prior is pretty wide here, so we restrict it a bit more with a `normal(0,10)` prior.
+
+
+```{r}
+#| eval: FALSE
+prior.1 = c(prior(normal( 50, 20), nlpar=w0,           lb=0),
+            prior(normal(300,150), nlpar=wmax,         lb=0),
+            prior(gamma(2,10),     nlpar=r,            lb=0),
+            prior(normal(0,10),    class=sd, nlpar=w0, lb=0),
+            prior(gamma(2,0.1),    class=shape,        lb=0))
+
+fit.1 = brm(mod.1,
+            prior = prior.1,
+            data = df)
+
+summary(fit.1)
+```
+
+```{r}
+#| echo: FALSE
+prior.1 = c(prior(normal( 50, 20), nlpar=w0,           lb=0),
+            prior(normal(300,150), nlpar=wmax,         lb=0),
+            prior(gamma(2,10),     nlpar=r,            lb=0),
+            prior(normal(0,10),    class=sd, nlpar=w0, lb=0),
+            prior(gamma(2,0.1),    class=shape,        lb=0))
+
+fit.1 = brm(mod.1,
+            prior = prior.1,
+            data = df,
+            file = "fit_1",
+            file_refit = "on_change")
+
+summary(fit.1)
+```
+
+The model fit looks fine and estimates a joint mean initial weight `w0_Intercept`, while the 50 individual initial weights vary by `sd(w0_Intercept)`. `conditional_effects()` plots **marginal** fitted values by default (population-level, fixed effects only).
+
+
+```{r}
+plot(conditional_effects(fit.1,
+                         effects = "Time:Diet",
+                         prob = 0),
+     points = TRUE)
+```
+
+For plotting **conditional** fitted values (individual-level, including random effects), we define a new data frame for predictions that uses Chick ID and its corresponding diet as predictors. `fitted(..., re_formula=NULL)` forces the inclusion of random effects in the prediction. 
+
+```{r}
+newdata = merge(unique(df[, c("Chick", "Diet")]),
+                data.frame(Time=seq(0, 21, length.out=100)))
+preds = cbind(newdata, 
+              fitted(fit.1, newdata=newdata, re_formula=NULL))
+head(preds)
+
+ggplot(preds, aes(Time, Estimate, group=Chick, colour=Diet)) +
+  geom_line(alpha=0.6) +
+  geom_jitter(data=df, aes(y=weight), size=1.0, alpha=0.6) +
+  labs(y = "weight")
+```
+
+Do these predictions make sense? We notice the model is trying to capture individual variation in growth curves by a relatively strong variation in initial weight (the only parameter depending on predictor `Chick`). However, observed initial weights vary much less. This tells me that we should also model individual variation in growth rates and maximum weights, which also makes sense biologically!
+
+Finally, we check overall model fit using `pp_check` & `DHARMa`, which also reveals that there is only minor mismatch between observed and predicted distributions.
+
+```{r}
+#| warning: FALSE
+p1 = pp_check(fit.1, ndraws=200) + theme(legend.position="top") 
+p2 = pp_check(fit.1, type="scatter_avg", ndraws=200)   
+p1 + p2
+model.check = createDHARMa(
+  simulatedResponse = t(posterior_predict(fit.1)),
+  observedResponse = df$weight,
+  fittedPredictedResponse = apply(t(posterior_epred(fit.1)), 1, mean))
+plot(model.check)
+```
+
+
+
+### Full random effects
+
+We now let all three model parameters vary between Chick individuals. Adding `+(1|Chick)` to every parameter takes care of that. This assumes that an individual's deviation from the three population-level means would be independent. However, it makes sense to allow deviations to be correlated. E.g. some individuals just might do better in both growth and final size (positive correlation), or conversely there might be a trade-off between fast growth and final size (negative correlation). This can be modeled with a multivariate distribution and a 3x3 correlation matrix. The pairwise correlations are estimated automatically. In brms, we just tag all random effects that should be modeled jointly with the same identifier (here: `ID1`). While it seems to make the model overly complex, this approach can actually restrict the model parameters to more reasonable values.
+
+Here, we add the random effects `+(1|ID1|Chick)` to all model parameters and also specify priors for all population-level means and individual-level standard deviations (don't bother that these appear multiple times in the table below). A prior for the correlation matrix `class=L` is provided automatically.
+
+```{r}
+mod.2 = bf(weight ~ wmax/(1.0+(wmax-w0)/w0*exp(-r*Time)),
+           family = Gamma(link="identity"),
+           w0   ~ (1|ID1|Chick),
+           wmax ~ 0 + Diet + (1|ID1|Chick),
+           r    ~ 0 + Diet + (1|ID1|Chick),
+           nl = TRUE)
+
+prior.2 = c(prior(normal( 50, 20), nlpar=w0,             lb=0),
+            prior(normal(300,150), nlpar=wmax,           lb=0),
+            prior(gamma(2,10),     nlpar=r,              lb=0),
+            prior(normal(0,10),    class=sd, nlpar=w0,   lb=0),
+            prior(normal(0,10),    class=sd, nlpar=wmax, lb=0),
+            prior(normal(0,0.1),   class=sd, nlpar=r,    lb=0), 
+            prior(gamma(2,0.1),    class=shape,          lb=0))
+
+validate_prior(formula = mod.2,
+               prior = prior.2,
+               data = df)
+```
+
+Fitting this model totally fails. Trying multiple times, I always end up with hundreds of divergent transition, some chains crashing, or not finding feasible initial values in the first place. What's the issue? Our model needs positive parameters on individual-level! Just providing positive priors for all three population-level means and hoping that (normally distributed & unrestricted) individual variation still keep individual-level parameters positive throughout the sampling process didn't work out here. 
+
+
+```{r}
+#| eval: FALSE
+try({
+  fit.2 = brm(mod.2,
+              prior = prior.2,
+              data = df)
+})
+```
+
+```{r}
+#| echo: FALSE
+#| warning: FALSE
+try({
+  fit.2 = brm(mod.2,
+              prior = prior.2,
+              data = df,
+              file = "fit_2_1",
+              file_refit = "on_change")
+})
+```
+
+So what can we do? There is no rule about individual-level parameters needing to be normally distributed around their population mean, it's just that brms handles it this way when specifying `p~(1|group)`. We could either specify a custom Stan model with a positive distribution (gamma or lognormal), or we could introduce a log-link on the random effects in brms to keep them positive.
+
+### Full random effects, log link
+
+Each of the three model parameters is now defined on its logscale, where it can be unrestricted (positive or negative). Then, a nonlinear formula `nlf()` uses the exponential function to transform them to the positive scale. Note that priors are now defined for population-level log-means, so we replace the previous `prior(normal(50,20), nlpar=w0, lb=0)` by `prior(normal(log(50),0.5), nlpar=w0log)` etc. with corresponding prior means and a prior sdev of 0.5 on logscale. This logscale sdev was chosen because previous sdevs were about half of the mean. Also, individual deviations are now on logscale, and `class=sd` priors are adjusted, too.
+
+```{r}
+mod.2 = bf(weight ~ wmax/(1.0+(wmax-w0)/w0*exp(-r*Time)),
+           family = Gamma(link="identity"),
+           w0log   ~ (1|ID1|Chick),
+           wmaxlog ~ 0 + Diet + (1|ID1|Chick),
+           rlog    ~ 0 + Diet + (1|ID1|Chick),
+           nlf(w0  ~ exp(w0log)),
+           nlf(wmax~ exp(wmaxlog)),
+           nlf(r   ~ exp(rlog)),
+           nl = TRUE)
+
+prior.2 = c(prior(normal(log(50), 0.5), nlpar=w0log),
+            prior(normal(log(300),0.5), nlpar=wmaxlog),
+            prior(normal(log(0.1),0.5), nlpar=rlog), 
+            prior(normal(0,0.5),        class=sd, nlpar=w0log,   lb=0),
+            prior(normal(0,0.5),        class=sd, nlpar=wmaxlog, lb=0),
+            prior(normal(0,0.5),        class=sd, nlpar=rlog,    lb=0), 
+            prior(gamma(2,0.1),         class=shape,             lb=0))
+
+validate_prior(formula = mod.2,
+               prior = prior.2,
+               data = df)
+```
+
+The model fit runs without any issues! 
+
+```{r}
+#| eval: FALSE
+fit.2 = brm(mod.2,
+            prior = prior.2,
+            data = df)
+
+summary(fit.2)
+```
+
+```{r}
+#| echo: FALSE
+fit.2 = brm(mod.2,
+            prior = prior.2,
+            data = df,
+            file = "fit_2_2",
+            file_refit = "on_change")
+
+summary(fit.2)
+```
+
+
+There are a couple of things to notice:
+
+- All parameter estimates are on logscale
+- `sd` parameters describe **relative** parameter variation when transformed back to linear scale. `sd(w0log)` is much smaller than `sd(wmaxlog)` and `sd(r)`, so individual variation really is attributed to the growth process, not initial hatch weights (as falsely assumed in the previous model).
+- There is a strong negative correlation `cor(wmaxlog,rlog)` for the individual deviation from diet-specific population means, maybe indicating some life-history trade-offs.
+- The `shape` parameter of the residual gamma distribution is really large. This means residuals are small with an sdev of $\sigma=\mu/\sqrt{\text{shape}}\approx0.05\ \mu$, so the data is fitted really well.
+
+First, **marginal** fitted values are looking similar to the previous model fit, at least when we just plot mean fitted values with `prob=0`. Credible intervals are actually quite wide in this full random effects model. 
+
+```{r}
+plot(conditional_effects(fit.2,
+                         effects = "Time:Diet",
+                         prob = 0),
+     points = TRUE)
+```
+
+Second, **conditional** fitted values are looking much better now, with individual-level variation more attributed to growth rates and final weights, that to initial weights.
+
+```{r}
+newdata = merge(unique(df[, c("Chick", "Diet")]),
+                data.frame(Time=seq(0, 21, length.out=100)))
+preds = cbind(newdata, 
+              fitted(fit.2, newdata=newdata, re_formula=NULL))
+head(preds)
+
+ggplot(preds, aes(Time, Estimate, group=Chick, colour=Diet)) +
+  geom_line(alpha=0.6) +
+  geom_jitter(data=df, aes(y=weight), size=1.0, alpha=0.6) +
+  labs(y = "weight")
+```
+
+Finally, checking model fit reveals a very close correspondence of observed and predicted data distributions (remember the large `shape` parameter). DHARMa residuals still detect some systematic mismatch. However, these residual plots are scale-independent, so here they just describe that these already tiny residuals don't fully match the gamma distribution.   
+
+```{r}
+#| warning: FALSE
+p1 = pp_check(fit.2, ndraws=200) + theme(legend.position="top") 
+p2 = pp_check(fit.2, type="scatter_avg", ndraws=200)   
+p1 + p2
+model.check = createDHARMa(
+  simulatedResponse = t(posterior_predict(fit.2)),
+  observedResponse = df$weight,
+  fittedPredictedResponse = apply(t(posterior_epred(fit.2)), 1, mean))
+plot(model.check)
+```
+
+We are now happy with the model fit and can draw our attention back to the research question. `conditional_effects(..., nlpar="r")` transforms parameter estimates to the original scale, where there is a substantial overlap between diets. With `emmeans` we inspect pairwise contrast, it works however only on logscale (could use `fitted` to manually extract posterior distributions & contrasts on original scale). If we are just interested in the question of contrasts' credible intervals (HDP) overlapping with zero, it does not matter if we check on log- or linear scale.
+
+```{r}
+plot(conditional_effects(fit.2,
+                         effects="Diet",
+                         nlpar="r"))
+em_r = emmeans(fit.2, specs=~Diet, nlpar="rlog")
+em_r
+pairs(em_r)
+```
+
+Here, all 95% CIs of contrasts overlap with 0, corresponding to two-sided hypotheses. If interested in specific contrasts, the `hypothesis()` function calculates posterior probabilities. Testing a one-sided hypothesis, for example, reveals $P(\log(r_1)<\log(r_4))=0.96$.
+
+```{r}
+hypothesis(fit.2, "rlog_Diet1 < rlog_Diet4")
+```
+
+Testing differences in maximum weight, only Diet 3 shows some difference to the other diets, although parameter uncertainty is high. 
+
+
+```{r}
+plot(conditional_effects(fit.2,
+                         effects="Diet",
+                         nlpar="wmax"))
+em_wmax = emmeans(fit.2, specs=~Diet, nlpar="wmaxlog")
+em_wmax
+pairs(em_wmax)
+```
+
+How can we test the overall hypothesis that diet affects the growth process? One option is to define a null model and do a classical model comparison. 
+
+## Model comparison {#sec-model-comparison}
+
+### Null model
+
+The full model should be compared against a model that does not include `Diet` as a predictor. However, it should still account for the pseudo-replication inherent to this dataset. This model has the full random effects structure necessary to account for individual-level variation. There is just one problem: Since predictor `Chick` is **nested** in predictor `Diet`, this null model will now explain much of the variation previously explained by `Diet:Chick` just via predictor `Chick` alone.
+
+
+```{r}
+#| eval: FALSE
+mod.0 = bf(weight ~ wmax/(1.0+(wmax-w0)/w0*exp(-r*Time)),
+           family = Gamma(link="identity"),
+           w0log   ~ (1|ID1|Chick),
+           wmaxlog ~ (1|ID1|Chick),
+           rlog    ~ (1|ID1|Chick),
+           nlf(w0  ~ exp(w0log)),
+           nlf(wmax~ exp(wmaxlog)),
+           nlf(r   ~ exp(rlog)),
+           nl = TRUE)
+
+prior.0 = c(prior(normal(log(50), 0.5), nlpar=w0log),
+            prior(normal(log(300),0.5), nlpar=wmaxlog),
+            prior(normal(log(0.1),0.5), nlpar=rlog), 
+            prior(normal(0,0.5), class=sd, nlpar=w0log, lb=0),
+            prior(normal(0,0.5), class=sd, nlpar=wmaxlog, lb=0),
+            prior(normal(0,0.5), class=sd, nlpar=rlog, lb=0),
+            prior(gamma(2,0.1), class=shape))
+
+fit.0 = brm(mod.0,
+            prior = prior.0,
+            data = df)
+
+summary(fit.0)
+```
+
+
+```{r}
+#| echo: FALSE
+#| warning: FALSE
+mod.0 = bf(weight ~ wmax/(1.0+(wmax-w0)/w0*exp(-r*Time)),
+           family = Gamma(link="identity"),
+           w0log   ~ (1|ID1|Chick),
+           wmaxlog ~ (1|ID1|Chick),
+           rlog    ~ (1|ID1|Chick),
+           nlf(w0  ~ exp(w0log)),
+           nlf(wmax~ exp(wmaxlog)),
+           nlf(r   ~ exp(rlog)),
+           nl = TRUE)
+
+prior.0 = c(prior(normal(log(50), 0.5), nlpar=w0log),
+            prior(normal(log(300),0.5), nlpar=wmaxlog),
+            prior(normal(log(0.1),0.5), nlpar=rlog), 
+            prior(normal(0,0.5), class=sd, nlpar=w0log, lb=0),
+            prior(normal(0,0.5), class=sd, nlpar=wmaxlog, lb=0),
+            prior(normal(0,0.5), class=sd, nlpar=rlog, lb=0),
+            prior(gamma(2,0.1), class=shape))
+
+fit.0 = brm(mod.0,
+            prior = prior.0,
+            data = df,
+            file = "fit_2_0",
+            file_refit = "on_change")
+
+summary(fit.0)
+```
+
+```{r}
+plot(conditional_effects(fit.0,
+                         effects="Time"),
+     points = TRUE)
+
+newdata = merge(unique(df[, c("Chick", "Diet")]),
+                data.frame(Time = seq(0, 21, length.out = 100)))
+preds  = cbind(newdata, 
+               fitted(fit.0, newdata=newdata, re_formula = NULL))
+ggplot(preds, aes(Time, Estimate, group=Chick, colour=Diet)) +
+  geom_line(alpha=0.6) +
+  geom_point(data=df, aes(y=weight), size=0.8, alpha=0.5) +
+  labs(y = "weight") +
+  ylim(0,400)
+```
+
+Conditional fitted curves show how even this reduced model fits the data well through its random effects. Although R2 is a measure with limited explanatory power in nonlinear models, conditional R2 here serves as a indicator for the model fits being very similar: 
+
+```{r}
+#| warning: FALSE
+bayes_R2(fit.2)
+bayes_R2(fit.0)
+```
+
+Marginal R2, however, differ quite a lot:
+
+```{r}
+#| warning: FALSE
+bayes_R2(fit.2, re_formula=NA)
+bayes_R2(fit.0, re_formula=NA)
+```
+
+
+### Leave-one-out CV
+
+A standard method for model comparison with brms is [leave-one-out cross validation (LOO-CV)](https://mc-stan.org/loo/reference/loo-package.html). It measures predictive performance by how well the model would predict each observation, if the model was fitted to a reduced dataset not including this observation. Luckily, we don't have to re-fit the model $N$ times, since some mathematical wizardry approximates this measure by means of the already fitted model alone.
+
+Similar to AIC, LOO-CV implicitly weighs model fit and model complexity. The `loo()` function compares both models. As expected, both perform very similarly (low difference score < 4).
+
+```{r}
+#| eval: FALSE
+loo(fit.2, fit.0)
+```
+
+```{r}
+#| echo: FALSE
+#| warning: FALSE
+loo_compare(loo(fit.2), loo(fit.0))
+```
+
+The reason is that leave-one-out CV asks the wrong question here. Note that the data are grouped by `Chick`. Any single observation, if left out, can still be predicted very accurately from the remainder of the individual chick's time series. So it's no surprise that both models perform similarly on that level.
+
+### K-fold CV
+
+With grouped data, we need to ask a different question: How well can a whole chick individual's time series be predicted, if removing that chick individual from the data completely? If `Diet` really is an important predictor, just knowing an individual's diet will predict the whole time series much better than a model that does not use that information. This can be computed using [K-fold cross validation](https://mc-stan.org/loo/articles/loo2-elpd.html).
+
+This method just has one caveat: there is no mathematical trick to approximate this measure, and here we really have to re-fit each model $K=50$ times. The brms function `kfold()` automates this process, but this can take a considerable amount of CPU time. We can do two things to speed up this process: first, we fit each model with 1 MCMC chain only and second, we parallelize the 50 model fits and distribute them to multiple CPUs. Using 4 CPUs, this take about 30 minutes on my laptop (using the fast `brms.backend = "stanli"`).
+
+```{r}
+#| eval: FALSE
+library("future") # parallelization
+plan(multisession, workers=4) # start parallel with number of CPUs
+
+K = length(unique(df$Chick)) # group levels
+
+k2 = kfold(fit.2, K=K, folds="grouped", group="Chick", chains=1, cores=1)
+k0 = kfold(fit.0, K=K, folds="grouped", group="Chick", chains=1, cores=1)
+
+plan(sequential) # end parallel
+
+loo_compare(k2, k0)
+```
+
+```{r}
+#| echo: FALSE
+#| warning: FALSE
+load("kfold_loo.RData")
+loo_compare(k2, k0)
+```
+
+**This result backs our hypothesis that diet affects growth.** The "Diet" model performs better than the "Null" model, which is expressed in a substantial difference in predictive performance `elpd_diff`. 
+
+## Summary
+
+- brms allows proper statistical modeling with a nonlinear prediction function & parameters depending on additional predictors.
+- Prior specification & choice of a proper residual model (here: gamma distribution) are facilitated by prior & posterior predictive checks, and DHARMa residual analysis.
+- There are many built-in brms functions & compatible packages (e.g. emmeans) for predictions, plotting & testing; minimal additional coding effort.
+- I built up my model incrementally, starting with fixed effects (predictor Diet) and working my way up to a full random effects structure (predictor Chick).
+- Hypotheses can be translated in competing models and tested. However, a careful treatment of random effects was crucial here (K-fold CV). 
+
+
+```{r}
+#| include: FALSE
+options(
+  width = 80
+)
+``` 
+
+```{r}
+sessionInfo()
+```
+

@@ -2,6 +2,7 @@
   {
     "listing": "/blog.html",
     "items": [
+      "/posts/nonlinear-workflow/index.html",
       "/posts/scaling-timeseries/index.html"
     ]
   }
